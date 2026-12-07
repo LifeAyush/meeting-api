@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 
 from app.core.logging import JsonFormatter, meeting_id_var, request_id_var
 from tests.test_websocket_and_summary import _sine_wav_bytes
@@ -50,8 +51,16 @@ def test_websocket_connect_and_disconnect_logged_with_session_id(client, caplog)
             ws.send_bytes(_sine_wav_bytes())
             ws.receive_text()
 
-    records = [r for r in caplog.records if r.name == "app.websocket"]
-    messages = [r.getMessage() for r in records]
+    # The server side logs the disconnect on its own thread after the client
+    # closes, so give it a moment instead of racing it.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        records = [r for r in caplog.records if r.name == "app.websocket"]
+        messages = [r.getMessage() for r in records]
+        if "websocket disconnected" in messages:
+            break
+        time.sleep(0.02)
+
     assert "websocket connected" in messages
     assert "websocket disconnected" in messages
     assert any(m.startswith("chunk received") for m in messages)

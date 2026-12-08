@@ -63,6 +63,23 @@ See [`.env.example`](.env.example).
 | `OPENAI_API_KEY` | empty | Required for `SUMMARY_MODE=openai` |
 | `LOG_FORMAT` | `json` | `json` (one object per line) or `text` for local dev |
 | `LOG_LEVEL` | `INFO` | Standard level name; `DEBUG` logs each WebSocket chunk |
+| `WS_MAX_MESSAGE_BYTES` | `5242880` (5 MiB) | Largest single WebSocket audio message |
+| `WS_MAX_MEETING_BYTES` | `104857600` (100 MiB) | Total audio accepted per meeting, across all connections, for the life of the process |
+| `WS_QUEUE_SIZE` | `8` | Chunks buffered between the socket reader and transcription |
+
+### WebSocket limits and backpressure
+
+Each chunk is checked before it is queued. On a violation the server closes the socket with a close code and a reason string:
+
+| Close code | Meaning | Trigger |
+| --- | --- | --- |
+| `1009` | Message too big | A single message is larger than `WS_MAX_MESSAGE_BYTES` |
+| `1008` | Policy violation | The meeting's total audio would exceed `WS_MAX_MEETING_BYTES` |
+| `1003` | Unsupported data | The chunk is not a readable WAV (bad header, truncated, or zero frames) |
+
+Chunks already accepted are still transcribed and broadcast before the connection finishes closing.
+
+**Backpressure, not rejection.** Accepted chunks go through a bounded queue (`WS_QUEUE_SIZE`) to the transcription worker. When the queue is full the reader waits instead of reading more from the socket, so TCP flow control slows the client and memory stays bounded. I chose this over closing the socket on a full queue because a briefly slow transcription (for example a long Whisper call) is normal and shouldn't kill a live meeting, and no audio is lost. The cost is that a client sending faster than Whisper can transcribe is slowed to Whisper's speed; the per-meeting byte limit is what caps how much a client can push in total. Transcription runs in a worker thread so the event loop keeps serving other connections while the queue is full.
 
 ### Logging and request IDs
 

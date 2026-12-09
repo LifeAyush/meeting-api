@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.routes import meetings, summary, transcripts
 from app.api.v1.websocket import websocket_endpoint
+from app.core import metrics
 from app.core.logging import configure_logging
 from app.core.middleware import RequestIDMiddleware
 from app.db.session import init_db
@@ -13,6 +14,10 @@ def register_routes(app: FastAPI) -> None:
     app.include_router(transcripts.router, prefix="/api/v1/transcripts", tags=["transcripts"])
     app.include_router(summary.router, prefix="/api/v1/summary", tags=["summary"])
     app.add_api_websocket_route("/ws/meetings/{meeting_id}", websocket_endpoint)
+
+    @app.get("/metrics")
+    def get_metrics() -> dict:
+        return metrics.snapshot()
 
     @app.get("/health")
     def health() -> dict[str, str]:

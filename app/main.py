@@ -3,6 +3,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.routes import meetings, summary, transcripts
 from app.api.v1.websocket import websocket_endpoint
+from app.core.logging import configure_logging
+from app.core.middleware import RequestIDMiddleware
 from app.db.session import init_db
 
 
@@ -24,13 +26,17 @@ def register_middlewares(app: FastAPI) -> None:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
+    # Added last so it is outermost: the id is set before CORS and routes run.
+    app.add_middleware(RequestIDMiddleware)
 
 
 def create_app() -> FastAPI:
     # Import models so SQLAlchemy metadata is populated before create_all.
     import app.models  # noqa: F401
 
+    configure_logging()
     app = FastAPI(title="Meeting API", version="1.0.0")
     init_db()
     register_routes(app)

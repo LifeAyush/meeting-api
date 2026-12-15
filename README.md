@@ -61,6 +61,20 @@ See [`.env.example`](.env.example).
 | `WHISPER_MODEL` | `tiny` | Whisper checkpoint name |
 | `SUMMARY_MODE` | `mock` | `mock` or `openai` |
 | `OPENAI_API_KEY` | empty | Required for `SUMMARY_MODE=openai` |
+| `LOG_FORMAT` | `json` | `json` (one object per line) or `text` for local dev |
+| `LOG_LEVEL` | `INFO` | Standard level name; `DEBUG` logs each WebSocket chunk |
+
+### Logging and request IDs
+
+Every HTTP response carries an `X-Request-ID` header. If the client sends one (up to 128 printable characters, no spaces) it is echoed back; otherwise the API generates one. The id is attached to every log line emitted while the request is handled.
+
+Each WebSocket connection gets its own `session_id`, logged with the `meeting_id` on connect, on each received chunk (at `DEBUG`) and on disconnect.
+
+JSON log lines look like:
+
+```json
+{"timestamp": "...", "level": "INFO", "logger": "app.request", "message": "GET /health -> 200 in 0.4 ms", "request_id": "..."}
+```
 
 ## API sketch
 

@@ -12,3 +12,13 @@ def summary_mode() -> str:
 
 def openai_api_key() -> str | None:
     return os.getenv("OPENAI_API_KEY")
+
+
+def log_format() -> str:
+    """json | text"""
+    value = os.getenv("LOG_FORMAT", "json").strip().lower()
+    return value if value in {"json", "text"} else "json"
+
+
+def log_level() -> str:
+    return os.getenv("LOG_LEVEL", "INFO").strip().upper()

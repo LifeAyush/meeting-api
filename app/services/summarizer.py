@@ -5,6 +5,7 @@ import re
 
 from sqlalchemy.orm import Session
 
+from app.core import metrics
 from app.core.config import openai_api_key, summary_mode
 from app.crud.summary import create_summary, get_summary_by_meeting_id, parse_action_items
 from app.crud.transcript import get_transcripts_by_meeting
@@ -30,10 +31,11 @@ def summarize_meeting(db: Session, meeting_id: str) -> SummaryOut:
     transcripts = get_transcripts_by_meeting(db, meeting_id)
     full_text = "\n".join(f"{t.speaker}: {t.text}" for t in transcripts)
 
-    if summary_mode() == "openai" and openai_api_key():
-        summary_text, action_items = _summarize_with_openai(full_text)
-    else:
-        summary_text, action_items = _summarize_mock(full_text, transcripts)
+    with metrics.timed(meeting_id, "summarise"):
+        if summary_mode() == "openai" and openai_api_key():
+            summary_text, action_items = _summarize_with_openai(full_text)
+        else:
+            summary_text, action_items = _summarize_mock(full_text, transcripts)
 
     created = create_summary(
         db,

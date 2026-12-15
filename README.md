@@ -93,6 +93,26 @@ JSON log lines look like:
 {"timestamp": "...", "level": "INFO", "logger": "app.request", "message": "GET /health -> 200 in 0.4 ms", "request_id": "..."}
 ```
 
+### Latency metrics
+
+`GET /metrics` returns plain JSON with the count and p50/p95 latency (milliseconds, nearest-rank) for each pipeline stage, overall and per meeting. No extra dependency; counters live in process memory (last 1000 samples per meeting and stage) and reset on restart.
+
+| Stage | What is timed (per audio chunk, except `summarise`) |
+|---|---|
+| `receive` | Validation plus the wait for queue space. Grows when transcription falls behind (backpressure). |
+| `speaker_match` | Speaker embedding and matching |
+| `transcribe` | Whisper transcription |
+| `summarise` | One `POST /api/v1/summary/{meeting_id}` call |
+
+```json
+{"stages": {"receive": {"count": 1, "p50_ms": 0.1, "p95_ms": 0.1}, "...": "..."},
+ "meetings": {"<meeting_id>": {"receive": {"count": 1, "p50_ms": 0.1, "p95_ms": 0.1}, "...": "..."}}}
+```
+
+(The values above are placeholders showing the shape, not measurements.)
+
+**Measured numbers:** none yet. The demo path (`scripts/demo.py`, Whisper `tiny`, `SUMMARY_MODE=mock`) could not be run where this was written, because the Whisper `tiny` weights could not be downloaded (outbound access to the model host was blocked). To get real numbers, run the demo on a machine with network access, then read `GET /metrics` and record the figures here with the machine they came from.
+
 ## API sketch
 
 ```bash

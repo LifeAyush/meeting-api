@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import tempfile
+import time
 import uuid
 import wave
 from datetime import datetime
@@ -13,6 +14,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.orm import Session
 
 from app.core.config import ws_max_message_bytes, ws_max_meeting_bytes, ws_queue_size
+from app.core import metrics
 from app.core.logging import meeting_id_var, session_id_var
 from app.core.whisper import transcribe_file
 from app.crud.transcript import create_transcript
@@ -51,9 +53,11 @@ def validate_wav(data: bytes) -> str | None:
 
 
 async def _process_chunk(meeting_id: str, data: bytes) -> None:
-    embedding = get_speaker_embeddings(data)
-    matched_speaker = match_speaker(embedding, speaker_buffers[meeting_id])
-    transcript_text = await transcribe_audio(data)
+    with metrics.timed(meeting_id, "speaker_match"):
+        embedding = get_speaker_embeddings(data)
+        matched_speaker = match_speaker(embedding, speaker_buffers[meeting_id])
+    with metrics.timed(meeting_id, "transcribe"):
+        transcript_text = await transcribe_audio(data)
 
     db: Session = db_session.SessionLocal()
     try:
@@ -117,6 +121,7 @@ async def websocket_endpoint(websocket: WebSocket, meeting_id: str) -> None:
     try:
         while True:
             data = await websocket.receive_bytes()
+            received_at = time.perf_counter()
             logger.debug("chunk received: %d bytes", len(data))
 
             if len(data) > ws_max_message_bytes():
@@ -132,7 +137,10 @@ async def websocket_endpoint(websocket: WebSocket, meeting_id: str) -> None:
                 break
             meeting_audio_bytes[meeting_id] = total
 
+            # "receive" covers validation plus the wait for queue space, so
+            # backpressure shows up here when transcription falls behind.
             await queue.put(data)
+            metrics.record(meeting_id, "receive", time.perf_counter() - received_at)
 
         # Closed by us: let already-accepted chunks finish before returning.
         await queue.put(None)

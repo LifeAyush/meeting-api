@@ -22,3 +22,26 @@ def log_format() -> str:
 
 def log_level() -> str:
     return os.getenv("LOG_LEVEL", "INFO").strip().upper()
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def ws_max_message_bytes() -> int:
+    """Largest single WebSocket audio message accepted (default 5 MiB)."""
+    return _int_env("WS_MAX_MESSAGE_BYTES", 5 * 1024 * 1024)
+
+
+def ws_max_meeting_bytes() -> int:
+    """Total audio accepted per meeting across all messages (default 100 MiB)."""
+    return _int_env("WS_MAX_MEETING_BYTES", 100 * 1024 * 1024)
+
+
+def ws_queue_size() -> int:
+    """Chunks buffered between the socket reader and transcription (default 8)."""
+    return _int_env("WS_QUEUE_SIZE", 8)

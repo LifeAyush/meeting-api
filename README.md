@@ -1,172 +1,137 @@
 # Meeting API
 
-[![ci](https://github.com/LifeAyush/meeting-api/actions/workflows/ci.yml/badge.svg)](https://github.com/LifeAyush/meeting-api/actions/workflows/ci.yml)
+Meeting API is a small FastAPI server that turns short clips of meeting audio into text, with a speaker label on each clip. It can also write a summary with action items.
 
-https://github.com/LifeAyush/meeting-api
+Clips arrive over a WebSocket while the meeting is going on. [Whisper](https://github.com/openai/whisper) transcribes them and [Resemblyzer](https://github.com/resemble-ai/Resemblyzer) compares voices. Both run on your machine, and neither needs a GPU.
 
-FastAPI service that accepts meeting audio over a WebSocket, transcribes it with Whisper, matches speakers with Resemblyzer voice embeddings, stores transcripts in SQLite, and produces a summary with action items.
+Know these three things first:
 
-The server does **not** require a GPU. Demo defaults use Whisper `tiny` and `SUMMARY_MODE=mock` (no OpenAI key).
+- **Speaker labels are approximate.** Each clip gets one label, a random id such as `f989c42a`, never a name. Similar voices can share a label.
+- **The summary is a placeholder by default.** It repeats the start of the transcript and returns one fixed action item. Real summaries need an OpenAI key, and the transcript is sent to OpenAI.
+- **There is no login.** Run it on your own machine, not on the public internet.
 
-## What it does
+## Try it
 
-- **REST** — create/get meetings, list transcripts, create/get summaries (`/api/v1/...`)
-- **Stream audio** — `ws://localhost:8000/ws/meetings/{meeting_id}` accepts binary messages; each one must be a complete WAV file (for example a few seconds of audio), and each gets one transcript line back
-- **Whisper transcription** — model from `WHISPER_MODEL` (default `tiny`; use `base` for higher quality)
-- **Speaker matching** — each message gets one speaker label, a random id such as `1fb40963`, matched by voice against earlier messages in the same meeting. A message with two people talking still gets one label (this is not full pyannote diarization)
-- **Summary** — mock template by default, or OpenAI JSON summary + action items when `SUMMARY_MODE=openai`. The mock only previews the transcript and returns one fixed action item. Posting again rewrites the summary if there is new transcript text
-
-## Requirements
-
-- Python 3.11+
-- [ffmpeg](https://ffmpeg.org/) on `PATH` (Whisper)
-- A C compiler (Resemblyzer's `webrtcvad` dependency is built from source)
-- Network access on the first upload: Whisper downloads its model then (`tiny` is about 76 MB)
-- Optional: `OPENAI_API_KEY` when using OpenAI summaries
-
-## Quick start
+You need Docker, and a short WAV recording of someone speaking, saved as `clip.wav` (5 MB at most). This builds the image, which is about 3 GB, and starts the server:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
-python scripts/gen_fixture_wav.py
-uvicorn app.main:app --reload --env-file .env
+git clone https://github.com/LifeAyush/meeting-api
+cd meeting-api
+docker compose up --build -d --wait
 ```
 
-In another terminal:
+Put `clip.wav` in this folder, copy it in, and run the demo on it. The first clip is slower, because Whisper downloads its `tiny` model (about 76 MB):
 
 ```bash
-python scripts/demo.py
+docker compose cp clip.wav api:/tmp/clip.wav
+docker compose exec api python scripts/demo.py --wav /tmp/clip.wav
 ```
 
-That creates a meeting, uploads `fixtures/demo.wav`, prints transcripts, and returns a mock summary with action items. `demo.wav` is a one second test tone, so it checks the plumbing and its transcript means nothing. For real speech use `python scripts/demo.py --wav your.wav`.
+The demo creates a meeting, sends the clip, and asks for a summary. This is part of the output for a five second computer-generated voice:
 
-### Docker
-
-```bash
-python scripts/gen_fixture_wav.py
-docker compose up --build
-python scripts/demo.py
-```
-
-The port is published on `127.0.0.1` only. Compose reads `SUMMARY_MODE` and `OPENAI_API_KEY` from `.env` if present.
-
-Health: `GET /health` → `{"status":"ok"}`.
-
-## Configuration
-
-See [`.env.example`](.env.example).
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `DATABASE_URL` | `sqlite:///./meetings.db` | SQLAlchemy URL |
-| `WHISPER_MODEL` | `tiny` | Whisper checkpoint name |
-| `SUMMARY_MODE` | `mock` | `mock` or `openai` |
-| `OPENAI_API_KEY` | empty | Required for `SUMMARY_MODE=openai` |
-| `CORS_ALLOW_ORIGINS` | empty | Browser origins allowed to call the API, comma separated. Empty means none |
-| `LOG_FORMAT` | `json` | `json` (one object per line) or `text` for local dev |
-| `LOG_LEVEL` | `INFO` | Standard level name; `DEBUG` logs each WebSocket chunk |
-| `WS_MAX_MESSAGE_BYTES` | `5242880` (5 MiB) | Largest single WebSocket audio message |
-| `WS_MAX_MEETING_BYTES` | `104857600` (100 MiB) | Total audio accepted per meeting, across all connections, for the life of the process |
-| `WS_QUEUE_SIZE` | `8` | Chunks buffered between the socket reader and transcription |
-
-### WebSocket limits and backpressure
-
-Each chunk is checked before it is queued. On a violation the server closes the socket with a close code and a reason string:
-
-| Close code | Meaning | Trigger |
-| --- | --- | --- |
-| `1009` | Message too big | A single message is larger than `WS_MAX_MESSAGE_BYTES` |
-| `1008` | Policy violation | The meeting does not exist, or its total audio would exceed `WS_MAX_MEETING_BYTES` |
-| `1003` | Unsupported data | A text message, or a chunk that is not a readable WAV (bad or cut-off header, or no audio). If only the audio part is cut short, what is there is transcribed |
-
-Chunks already accepted are still transcribed and stored after the connection closes, whichever side closed it, and are sent to anyone else connected to the meeting. If a chunk fails, the sender gets `{"meeting_id": "...", "error": "chunk could not be processed"}`, the details are logged, and the next chunk carries on.
-
-**Backpressure, not rejection.** Accepted chunks go through a bounded queue (`WS_QUEUE_SIZE`) to the transcription worker. When the queue is full the reader waits instead of reading more from the socket, so TCP flow control slows the client and memory stays bounded. I chose this over closing the socket on a full queue because a briefly slow transcription (for example a long Whisper call) is normal and shouldn't kill a live meeting, and no audio is lost. The cost is that a client sending faster than Whisper can transcribe is slowed to Whisper's speed; the per-meeting byte limit is what caps how much a client can push in total. Transcription and speaker matching run in worker threads so the event loop keeps serving other connections. Whisper handles one chunk at a time for the whole process, so meetings running at once share its speed.
-
-### Logging and request IDs
-
-Every HTTP response carries an `X-Request-ID` header. If the client sends one (up to 128 printable characters, no spaces) it is echoed back; otherwise the API generates one. The id is attached to every log line emitted while the request is handled.
-
-Each WebSocket connection gets its own `session_id`, logged with the `meeting_id` on connect, on each received chunk (at `DEBUG`) and on disconnect.
-
-JSON log lines look like:
-
-```json
-{"timestamp": "...", "level": "INFO", "logger": "app.request", "message": "GET /health -> 200 in 0.4 ms", "request_id": "..."}
-```
-
-### Latency metrics
-
-`GET /metrics` returns plain JSON with the count and p50/p95 latency (milliseconds, nearest-rank) for each pipeline stage, overall and per meeting. No extra dependency; counters live in process memory (last 1000 samples per stage, overall and for the 100 most recently started meetings) and reset on restart.
-
-| Stage | What is timed (per audio chunk, except `summarise`) |
-|---|---|
-| `receive` | Validation plus the wait for queue space. Grows when transcription falls behind (backpressure). |
-| `speaker_match` | Speaker embedding and matching |
-| `transcribe` | Whisper transcription |
-| `summarise` | One `POST /api/v1/summary/{meeting_id}` call |
-
-```json
-{"stages": {"receive": {"count": 1, "p50_ms": 0.1, "p95_ms": 0.1}, "...": "..."},
- "meetings": {"<meeting_id>": {"receive": {"count": 1, "p50_ms": 0.1, "p95_ms": 0.1}, "...": "..."}}}
-```
-
-(The values above are placeholders showing the shape, not measurements.)
-
-**Measured numbers:** none published yet. Run the demo, then read `GET /metrics`.
-
-## API sketch
-
-```bash
-# Create meeting
-curl -s -X POST http://localhost:8000/api/v1/meetings/ \
-  -H 'Content-Type: application/json' \
-  -d '{"title":"Weekly sync"}'
-
-# List transcripts
-curl -s http://localhost:8000/api/v1/transcripts/<meeting_id>
-
-# Summarize (POST) / fetch (GET)
-curl -s -X POST http://localhost:8000/api/v1/summary/<meeting_id>
-```
-
-Summary JSON shape:
-
-```json
-{
-  "id": 1,
-  "meeting_id": "...",
-  "summary_text": "...",
-  "action_items": [{"owner": "spk1", "task": "...", "due_hint": "this week"}],
-  "created_at": "..."
+```text
+ws_payload= {
+  "id": 2,
+  "meeting_id": "cce1cd7a-e75f-4d65-a4a6-8d8899c297fd",
+  "speaker": "57f9c74f",
+  "timestamp": "2026-12-16T16:53:56.284440",
+  "text": "Good morning everyone! Let us begin with the budget for the next quarter and the hiring plan."
 }
 ```
 
-A summary request returns `503` if `SUMMARY_MODE=openai` has no key, and `502` if OpenAI fails. Transcript and summary times are UTC.
+No recording to hand? Leave out `--wav` and the demo sends a one second tone. That checks that everything runs, but the transcript will be empty.
 
-## Limits and privacy
+Run `docker compose down` when you are done, or `docker compose down -v` to delete the stored transcripts too.
 
-- **No authentication.** Anyone who can reach the port can create meetings, and can read any meeting whose id they know; `GET /metrics` lists recent ids. Keep it on your own machine or put it behind something that checks who is calling.
-- Audio is written to a temporary file while it is processed, then deleted. Transcripts and summaries stay in the SQLite file as plain text, and there is no delete endpoint.
-- `SUMMARY_MODE=openai` sends the full transcript to OpenAI. Everything else runs locally.
-- Speaker labels are approximate. Two people with similar voices can share a label, and a very short clip can get a new one. Accuracy has not been measured on real meetings.
-- Speaker labels and per-meeting audio totals live in memory. After a restart the same person gets a new label. Run a single server process.
+### Without Docker
 
-## Checks
+You need Python 3.11, [ffmpeg](https://ffmpeg.org/) and a C compiler.
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+uvicorn app.main:app --env-file .env
+```
+
+Then, in a second terminal:
+
+```bash
+source .venv/bin/activate
+python scripts/demo.py --wav clip.wav
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+    client[Client] -->|WAV clips| check[Check the clip]
+    check --> queue[Short queue]
+    queue --> voice[Compare voices]
+    voice --> whisper[Transcribe with Whisper]
+    whisper --> db[(SQLite)]
+    whisper -->|text and speaker label| client
+    db --> summary[Summary on request]
+```
+
+1. The client opens a WebSocket for a meeting and sends clips. Each one must be a complete WAV file.
+2. Clips wait in a short queue. When it is full, the server stops reading, so a fast client slows down and no audio is dropped.
+3. The voice in the clip is compared with the voices already heard in that meeting. The closest match above a threshold gets the label; otherwise the clip gets a new one.
+4. Whisper transcribes the clip. The text is stored and sent to everyone connected to the meeting.
+5. A summary is written when one is asked for, from the text stored so far.
+
+## What testing showed
+
+The automated tests replace the models with stand-ins, and they passed. Running the server with the real Whisper and Resemblyzer code showed problems they had missed.
+
+### Meetings hung when several ran at once
+
+With four meetings sending audio together, one got its transcript. The other three waited 90 seconds with no reply, and nothing was logged.
+
+All meetings share one Whisper model, and Whisper attaches temporary hooks to it while it works. Two clips at once interfered with each other. The error then ended that meeting's worker without a message. Now Whisper takes one clip at a time, and a clip that fails is logged and reported to its sender while the next one carries on. The same check gets four replies out of four.
+
+### Audio was lost when a client disconnected
+
+A client sent three clips and closed the connection normally. None were stored.
+
+The server cancelled its remaining work as soon as the client left. Now it finishes every clip it has accepted, and the same check stores all three.
+
+### A summary could be stuck on an empty meeting
+
+Asking for a summary before any audio arrived stored "No transcript content was available". Every later request returned that same text, however much was said afterwards.
+
+Now a stored summary is reused only until the meeting has newer text.
+
+The first two fixes are in [e23efb4](https://github.com/LifeAyush/meeting-api/commit/e23efb4) and the third is in [772bad4](https://github.com/LifeAyush/meeting-api/commit/772bad4).
+
+## Limits
+
+- **Clips, not a continuous stream.** Each clip is transcribed on its own, so a word cut in half between two clips can be lost.
+- **One speaker per clip.** If two people talk in a clip, it still gets one label. A very short clip can get a new label for someone already heard.
+- **Accuracy has not been measured on real meetings.** Only computer-generated voices have been tried, and two similar ones were given the same label.
+- **Real OpenAI summaries are untested.** The code has only been run against a canned reply.
+- **Transcripts are stored as plain text** in SQLite, and there is no way to delete one through the API. Audio is kept only while it is being processed.
+- **Anyone who can reach the port can use it**, and `GET /metrics` lists recent meeting ids.
+- **Run one server process.** Voices and audio totals are kept in memory, so after a restart the same person gets a new label.
+
+## More detail
+
+- [API](docs/api.md): routes, message format, close codes and size limits
+- [Configuration](docs/configuration.md): every setting, logs and metrics
+
+## Tests and code
 
 ```bash
 pytest -q
 ```
 
-CI runs pytest with Whisper, the voice encoder and OpenAI mocked, so it does not measure transcription or speaker accuracy. A manual WebSocket uploader remains at `testing/websocket_audio_chunk_upload_check.py` (originally contributed in the AniketMonty test commit).
+The tests do not download or run the models, so they say nothing about accuracy. To read the code, start with [`app/api/v1/websocket.py`](app/api/v1/websocket.py), then [`app/services/diarization.py`](app/services/diarization.py) and [`app/services/summarizer.py`](app/services/summarizer.py).
+
+The first WebSocket test client, in [`testing`](testing), came from AniketMonty.
+
+Questions about this project? [Book 30 minutes](https://cal.com/ayush-patil-s2zg3v/30min).
 
 ## License
 
 [MIT](LICENSE)
-
----
-
-Building something similar, or stuck on streaming audio or speech pipelines? Happy to dig in with you: [grab 30 min](https://cal.com/ayush-patil-s2zg3v/30min).

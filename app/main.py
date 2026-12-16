@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.routes import meetings, summary, transcripts
 from app.api.v1.websocket import websocket_endpoint
 from app.core import metrics
+from app.core.config import cors_allow_origins
 from app.core.logging import configure_logging
 from app.core.middleware import RequestIDMiddleware
 from app.db.session import init_db
@@ -27,8 +28,7 @@ def register_routes(app: FastAPI) -> None:
 def register_middlewares(app: FastAPI) -> None:
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=cors_allow_origins(),
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["X-Request-ID"],

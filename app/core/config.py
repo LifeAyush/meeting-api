@@ -24,6 +24,11 @@ def log_level() -> str:
     return os.getenv("LOG_LEVEL", "INFO").strip().upper()
 
 
+def cors_allow_origins() -> list[str]:
+    """Browser origins allowed to call the API (comma separated, default none)."""
+    return [o.strip() for o in os.getenv("CORS_ALLOW_ORIGINS", "").split(",") if o.strip()]
+
+
 def _int_env(name: str, default: int) -> int:
     try:
         value = int(os.getenv(name, ""))

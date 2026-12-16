@@ -1,7 +1,7 @@
 Manual checks (prefer scripts/demo.py for the happy path):
 
 1. Start the API:
-   uvicorn app.main:app --reload
+   uvicorn app.main:app --reload --env-file .env
 
 2. Create a meeting:
    curl -s -X POST http://localhost:8000/api/v1/meetings/ \

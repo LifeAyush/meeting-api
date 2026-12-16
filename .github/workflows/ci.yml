@@ -23,8 +23,8 @@ jobs:
       - name: Install Python deps
         run: |
           python -m pip install --upgrade pip
-          # CPU-only torch: the default Linux wheel pulls ~2 GB of CUDA libraries.
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          # CPU-only torch, same version as the Dockerfile (see the note there).
+          pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
       - name: Generate fixture WAV
         run: python scripts/gen_fixture_wav.py

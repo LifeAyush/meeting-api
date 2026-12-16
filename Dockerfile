@@ -9,8 +9,10 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY requirements.txt .
-# CPU-only torch: the default Linux wheel pulls large CUDA libraries.
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+# CPU-only torch: the default Linux wheel pulls large CUDA libraries. Pinned
+# because newer versions reject the setuptools pin in requirements.txt, and pip
+# would then replace this one with the CUDA build.
+RUN pip install --no-cache-dir torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app

@@ -152,6 +152,7 @@ A summary request returns `503` if `SUMMARY_MODE=openai` has no key, and `502` i
 - **No authentication.** Anyone who can reach the port can create meetings, and can read any meeting whose id they know; `GET /metrics` lists recent ids. Keep it on your own machine or put it behind something that checks who is calling.
 - Audio is written to a temporary file while it is processed, then deleted. Transcripts and summaries stay in the SQLite file as plain text, and there is no delete endpoint.
 - `SUMMARY_MODE=openai` sends the full transcript to OpenAI. Everything else runs locally.
+- Speaker labels are approximate. Two people with similar voices can share a label, and a very short clip can get a new one. Accuracy has not been measured on real meetings.
 - Speaker labels and per-meeting audio totals live in memory. After a restart the same person gets a new label. Run a single server process.
 
 ## Checks

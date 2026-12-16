@@ -2,10 +2,12 @@ services:
   api:
     build: .
     ports:
-      - "8000:8000"
+      # Local only: the API has no authentication.
+      - "127.0.0.1:8000:8000"
     environment:
       WHISPER_MODEL: tiny
-      SUMMARY_MODE: mock
+      SUMMARY_MODE: ${SUMMARY_MODE:-mock}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       DATABASE_URL: sqlite:////data/meetings.db
     volumes:
       - meeting-data:/data

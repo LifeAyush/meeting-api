@@ -11,15 +11,17 @@ The server does **not** require a GPU. Demo defaults use Whisper `tiny` and `SUM
 ## What it does
 
 - **REST** — create/get meetings, list transcripts, create/get summaries (`/api/v1/...`)
-- **Stream audio** — `ws://localhost:8000/ws/meetings/{meeting_id}` accepts raw WAV bytes
+- **Stream audio** — `ws://localhost:8000/ws/meetings/{meeting_id}` accepts binary messages; each one must be a complete WAV file (for example a few seconds of audio), and each gets one transcript line back
 - **Whisper transcription** — model from `WHISPER_MODEL` (default `tiny`; use `base` for higher quality)
-- **Speaker matching** — Resemblyzer embeddings compared per meeting (not full pyannote diarization)
-- **Summary** — mock template by default, or OpenAI JSON summary + action items when `SUMMARY_MODE=openai`
+- **Speaker matching** — each message gets one speaker label, a random id such as `1fb40963`, matched by voice against earlier messages in the same meeting. A message with two people talking still gets one label (this is not full pyannote diarization)
+- **Summary** — mock template by default, or OpenAI JSON summary + action items when `SUMMARY_MODE=openai`. The mock only previews the transcript and returns one fixed action item. Posting again rewrites the summary if there is new transcript text
 
 ## Requirements
 
 - Python 3.11+
 - [ffmpeg](https://ffmpeg.org/) on `PATH` (Whisper)
+- A C compiler (Resemblyzer's `webrtcvad` dependency is built from source)
+- Network access on the first upload: Whisper downloads its model then (`tiny` is about 76 MB)
 - Optional: `OPENAI_API_KEY` when using OpenAI summaries
 
 ## Quick start
@@ -30,7 +32,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 python scripts/gen_fixture_wav.py
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --env-file .env
 ```
 
 In another terminal:
@@ -39,7 +41,7 @@ In another terminal:
 python scripts/demo.py
 ```
 
-That creates a meeting, uploads `fixtures/demo.wav`, prints transcripts, and returns a mock summary with action items.
+That creates a meeting, uploads `fixtures/demo.wav`, prints transcripts, and returns a mock summary with action items. `demo.wav` is a one second test tone, so it checks the plumbing and its transcript means nothing. For real speech use `python scripts/demo.py --wav your.wav`.
 
 ### Docker
 
@@ -48,6 +50,8 @@ python scripts/gen_fixture_wav.py
 docker compose up --build
 python scripts/demo.py
 ```
+
+The port is published on `127.0.0.1` only. Compose reads `SUMMARY_MODE` and `OPENAI_API_KEY` from `.env` if present.
 
 Health: `GET /health` → `{"status":"ok"}`.
 
@@ -61,6 +65,7 @@ See [`.env.example`](.env.example).
 | `WHISPER_MODEL` | `tiny` | Whisper checkpoint name |
 | `SUMMARY_MODE` | `mock` | `mock` or `openai` |
 | `OPENAI_API_KEY` | empty | Required for `SUMMARY_MODE=openai` |
+| `CORS_ALLOW_ORIGINS` | empty | Browser origins allowed to call the API, comma separated. Empty means none |
 | `LOG_FORMAT` | `json` | `json` (one object per line) or `text` for local dev |
 | `LOG_LEVEL` | `INFO` | Standard level name; `DEBUG` logs each WebSocket chunk |
 | `WS_MAX_MESSAGE_BYTES` | `5242880` (5 MiB) | Largest single WebSocket audio message |
@@ -74,12 +79,12 @@ Each chunk is checked before it is queued. On a violation the server closes the 
 | Close code | Meaning | Trigger |
 | --- | --- | --- |
 | `1009` | Message too big | A single message is larger than `WS_MAX_MESSAGE_BYTES` |
-| `1008` | Policy violation | The meeting's total audio would exceed `WS_MAX_MEETING_BYTES` |
-| `1003` | Unsupported data | The chunk is not a readable WAV (bad header, truncated, or zero frames) |
+| `1008` | Policy violation | The meeting does not exist, or its total audio would exceed `WS_MAX_MEETING_BYTES` |
+| `1003` | Unsupported data | A text message, or a chunk that is not a readable WAV (bad or cut-off header, or no audio). If only the audio part is cut short, what is there is transcribed |
 
-Chunks already accepted are still transcribed and broadcast before the connection finishes closing.
+Chunks already accepted are still transcribed and stored after the connection closes, whichever side closed it, and are sent to anyone else connected to the meeting. If a chunk fails, the sender gets `{"meeting_id": "...", "error": "chunk could not be processed"}`, the details are logged, and the next chunk carries on.
 
-**Backpressure, not rejection.** Accepted chunks go through a bounded queue (`WS_QUEUE_SIZE`) to the transcription worker. When the queue is full the reader waits instead of reading more from the socket, so TCP flow control slows the client and memory stays bounded. I chose this over closing the socket on a full queue because a briefly slow transcription (for example a long Whisper call) is normal and shouldn't kill a live meeting, and no audio is lost. The cost is that a client sending faster than Whisper can transcribe is slowed to Whisper's speed; the per-meeting byte limit is what caps how much a client can push in total. Transcription runs in a worker thread so the event loop keeps serving other connections while the queue is full.
+**Backpressure, not rejection.** Accepted chunks go through a bounded queue (`WS_QUEUE_SIZE`) to the transcription worker. When the queue is full the reader waits instead of reading more from the socket, so TCP flow control slows the client and memory stays bounded. I chose this over closing the socket on a full queue because a briefly slow transcription (for example a long Whisper call) is normal and shouldn't kill a live meeting, and no audio is lost. The cost is that a client sending faster than Whisper can transcribe is slowed to Whisper's speed; the per-meeting byte limit is what caps how much a client can push in total. Transcription and speaker matching run in worker threads so the event loop keeps serving other connections. Whisper handles one chunk at a time for the whole process, so meetings running at once share its speed.
 
 ### Logging and request IDs
 
@@ -95,7 +100,7 @@ JSON log lines look like:
 
 ### Latency metrics
 
-`GET /metrics` returns plain JSON with the count and p50/p95 latency (milliseconds, nearest-rank) for each pipeline stage, overall and per meeting. No extra dependency; counters live in process memory (last 1000 samples per meeting and stage) and reset on restart.
+`GET /metrics` returns plain JSON with the count and p50/p95 latency (milliseconds, nearest-rank) for each pipeline stage, overall and per meeting. No extra dependency; counters live in process memory (last 1000 samples per stage, overall and for the 100 most recently started meetings) and reset on restart.
 
 | Stage | What is timed (per audio chunk, except `summarise`) |
 |---|---|
@@ -111,7 +116,7 @@ JSON log lines look like:
 
 (The values above are placeholders showing the shape, not measurements.)
 
-**Measured numbers:** none yet. The demo path (`scripts/demo.py`, Whisper `tiny`, `SUMMARY_MODE=mock`) could not be run where this was written, because the Whisper `tiny` weights could not be downloaded (outbound access to the model host was blocked). To get real numbers, run the demo on a machine with network access, then read `GET /metrics` and record the figures here with the machine they came from.
+**Measured numbers:** none published yet. Run the demo, then read `GET /metrics`.
 
 ## API sketch
 
@@ -140,13 +145,23 @@ Summary JSON shape:
 }
 ```
 
+A summary request returns `503` if `SUMMARY_MODE=openai` has no key, and `502` if OpenAI fails. Transcript and summary times are UTC.
+
+## Limits and privacy
+
+- **No authentication.** Anyone who can reach the port can create meetings, and can read any meeting whose id they know; `GET /metrics` lists recent ids. Keep it on your own machine or put it behind something that checks who is calling.
+- Audio is written to a temporary file while it is processed, then deleted. Transcripts and summaries stay in the SQLite file as plain text, and there is no delete endpoint.
+- `SUMMARY_MODE=openai` sends the full transcript to OpenAI. Everything else runs locally.
+- Speaker labels are approximate. Two people with similar voices can share a label, and a very short clip can get a new one. Accuracy has not been measured on real meetings.
+- Speaker labels and per-meeting audio totals live in memory. After a restart the same person gets a new label. Run a single server process.
+
 ## Checks
 
 ```bash
 pytest -q
 ```
 
-CI runs pytest with Whisper/encoder boundaries mocked (no large model download required for the default suite). A manual WebSocket uploader remains at `testing/websocket_audio_chunk_upload_check.py` (originally contributed in the AniketMonty test commit).
+CI runs pytest with Whisper, the voice encoder and OpenAI mocked, so it does not measure transcription or speaker accuracy. A manual WebSocket uploader remains at `testing/websocket_audio_chunk_upload_check.py` (originally contributed in the AniketMonty test commit).
 
 ## License
 

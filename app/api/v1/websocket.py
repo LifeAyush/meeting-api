@@ -8,15 +8,16 @@ import tempfile
 import time
 import uuid
 import wave
-from datetime import datetime
+from datetime import datetime, timezone
 
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import WebSocket
 from sqlalchemy.orm import Session
 
 from app.core.config import ws_max_message_bytes, ws_max_meeting_bytes, ws_queue_size
 from app.core import metrics
 from app.core.logging import meeting_id_var, session_id_var
 from app.core.whisper import transcribe_file
+from app.crud.meeting import get_meeting
 from app.crud.transcript import create_transcript
 from app.db import session as db_session
 from app.schemas.transcript import TranscriptCreate
@@ -25,11 +26,11 @@ from app.services.diarization import get_speaker_embeddings, match_speaker
 logger = logging.getLogger("app.websocket")
 
 active_connections: dict[str, list[WebSocket]] = {}
-speaker_buffers: dict[str, dict[str, list]] = {}
+speaker_buffers: dict[str, dict[str, tuple]] = {}
 
 
-CLOSE_UNSUPPORTED_DATA = 1003  # malformed / non-WAV chunk
-CLOSE_POLICY_VIOLATION = 1008  # per-meeting audio limit reached
+CLOSE_UNSUPPORTED_DATA = 1003  # text message, or malformed / non-WAV chunk
+CLOSE_POLICY_VIOLATION = 1008  # unknown meeting, or per-meeting audio limit reached
 CLOSE_MESSAGE_TOO_BIG = 1009  # single message over the size limit
 
 meeting_audio_bytes: dict[str, int] = {}
@@ -45,50 +46,69 @@ def validate_wav(data: bytes) -> str | None:
         return "not a WAV file (missing RIFF/WAVE header)"
     try:
         with wave.open(io.BytesIO(data)) as wf:
-            if wf.getnframes() == 0:
+            # Read a frame: the header can promise audio that is not there.
+            if not wf.readframes(1):
                 return "WAV chunk contains no audio frames"
     except (wave.Error, EOFError) as exc:
         return f"malformed WAV: {exc}"
     return None
 
 
-async def _process_chunk(meeting_id: str, data: bytes) -> None:
-    with metrics.timed(meeting_id, "speaker_match"):
-        embedding = get_speaker_embeddings(data)
-        matched_speaker = match_speaker(embedding, speaker_buffers[meeting_id])
-    with metrics.timed(meeting_id, "transcribe"):
-        transcript_text = await transcribe_audio(data)
-
+def _meeting_exists(meeting_id: str) -> bool:
     db: Session = db_session.SessionLocal()
     try:
-        new_transcript = create_transcript(
+        return get_meeting(db, meeting_id) is not None
+    finally:
+        db.close()
+
+
+def _store_transcript(meeting_id: str, speaker: str, text: str) -> dict:
+    db: Session = db_session.SessionLocal()
+    try:
+        row = create_transcript(
             db,
             TranscriptCreate(
                 meeting_id=meeting_id,
-                speaker=matched_speaker,
-                text=transcript_text,
-                timestamp=datetime.now(),
+                speaker=speaker,
+                text=text,
+                timestamp=datetime.now(timezone.utc).replace(tzinfo=None),
             ),
         )
-        payload = {
-            "id": new_transcript.id,
+        return {
+            "id": row.id,
             "meeting_id": meeting_id,
-            "speaker": matched_speaker,
-            "timestamp": new_transcript.timestamp.isoformat(),
-            "text": transcript_text,
+            "speaker": speaker,
+            "timestamp": row.timestamp.isoformat(),
+            "text": text,
         }
     finally:
         db.close()
 
+
+async def _process_chunk(meeting_id: str, data: bytes) -> None:
+    # Model and database calls block, so they all run in worker threads.
+    with metrics.timed(meeting_id, "speaker_match"):
+        embedding = await asyncio.to_thread(get_speaker_embeddings, data)
+        speaker = match_speaker(embedding, speaker_buffers[meeting_id])
+    with metrics.timed(meeting_id, "transcribe"):
+        text = await transcribe_audio(data)
+    payload = await asyncio.to_thread(_store_transcript, meeting_id, speaker, text)
     await broadcast(meeting_id, payload)
 
 
-async def _worker(meeting_id: str, queue: asyncio.Queue) -> None:
+async def _worker(websocket: WebSocket, meeting_id: str, queue: asyncio.Queue) -> None:
     while True:
         data = await queue.get()
         if data is None:
             return
-        await _process_chunk(meeting_id, data)
+        try:
+            await _process_chunk(meeting_id, data)
+        except Exception:
+            # One bad chunk must not stop the ones behind it.
+            logger.exception("chunk could not be processed")
+            await _send(
+                websocket, {"meeting_id": meeting_id, "error": "chunk could not be processed"}
+            )
 
 
 async def websocket_endpoint(websocket: WebSocket, meeting_id: str) -> None:
@@ -104,23 +124,32 @@ async def websocket_endpoint(websocket: WebSocket, meeting_id: str) -> None:
     await websocket.accept()
     logger.info("websocket connected")
 
-    if meeting_id not in active_connections:
-        active_connections[meeting_id] = []
-    active_connections[meeting_id].append(websocket)
-
-    if meeting_id not in speaker_buffers:
-        speaker_buffers[meeting_id] = {}
-
-    queue = _new_queue(ws_queue_size())
-    worker = asyncio.create_task(_worker(meeting_id, queue))
-
     async def reject(code: int, reason: str) -> None:
         logger.warning("closing websocket: %s (code %d)", reason, code)
         await websocket.close(code=code, reason=reason)
 
+    if not await asyncio.to_thread(_meeting_exists, meeting_id):
+        await reject(CLOSE_POLICY_VIOLATION, "unknown meeting")
+        session_id_var.reset(session_token)
+        meeting_id_var.reset(meeting_token)
+        return
+
+    active_connections.setdefault(meeting_id, []).append(websocket)
+    speaker_buffers.setdefault(meeting_id, {})
+    queue = _new_queue(ws_queue_size())
+    worker = asyncio.create_task(_worker(websocket, meeting_id, queue))
+
     try:
         while True:
-            data = await websocket.receive_bytes()
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                logger.info("websocket disconnected")
+                _forget_connection(meeting_id, websocket)
+                break
+            data = message.get("bytes")
+            if data is None:
+                await reject(CLOSE_UNSUPPORTED_DATA, "expected binary WAV data, got text")
+                break
             received_at = time.perf_counter()
             logger.debug("chunk received: %d bytes", len(data))
 
@@ -142,20 +171,23 @@ async def websocket_endpoint(websocket: WebSocket, meeting_id: str) -> None:
             await queue.put(data)
             metrics.record(meeting_id, "receive", time.perf_counter() - received_at)
 
-        # Closed by us: let already-accepted chunks finish before returning.
+        # Whoever closed, finish the chunks that were already accepted.
         await queue.put(None)
         await worker
-    except WebSocketDisconnect:
-        logger.info("websocket disconnected")
-        worker.cancel()
     finally:
-        connections = active_connections.get(meeting_id, [])
-        if websocket in connections:
-            connections.remove(websocket)
+        _forget_connection(meeting_id, websocket)
         if not worker.done():
             worker.cancel()
         session_id_var.reset(session_token)
         meeting_id_var.reset(meeting_token)
+
+
+def _forget_connection(meeting_id: str, websocket: WebSocket) -> None:
+    connections = active_connections.get(meeting_id, [])
+    if websocket in connections:
+        connections.remove(websocket)
+    if not connections:
+        active_connections.pop(meeting_id, None)
 
 
 async def transcribe_audio(audio_bytes: bytes) -> str:
@@ -169,7 +201,11 @@ async def transcribe_audio(audio_bytes: bytes) -> str:
 async def broadcast(meeting_id: str, message: dict) -> None:
     """Broadcast a message to all active WebSocket connections for a meeting."""
     for connection in list(active_connections.get(meeting_id, [])):
-        try:
-            await connection.send_text(json.dumps(message))
-        except Exception:  # peer already closed; keep serving the others
-            logger.debug("broadcast to closed connection skipped")
+        await _send(connection, message)
+
+
+async def _send(websocket: WebSocket, message: dict) -> None:
+    try:
+        await websocket.send_text(json.dumps(message))
+    except Exception:  # peer already closed; keep serving the others
+        logger.debug("message to closed connection skipped")

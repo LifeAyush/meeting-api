@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import threading
+
 import whisper
 
 from app.core.config import whisper_model_name
 
 _model = None
+# Whisper decoding installs hooks on the shared model, so two threads running it
+# at once corrupt each other's state. Every use of the model takes this lock.
+_lock = threading.Lock()
 
 
 def get_whisper_model():
@@ -22,5 +27,6 @@ def reset_whisper_model() -> None:
 
 
 def transcribe_file(path: str) -> str:
-    result = get_whisper_model().transcribe(path)
+    with _lock:
+        result = get_whisper_model().transcribe(path)
     return (result.get("text") or "").strip()

@@ -1,15 +1,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
 from app.core import metrics
 from app.core.config import openai_api_key, summary_mode
-from app.crud.summary import create_summary, get_summary_by_meeting_id, parse_action_items
+from app.crud.summary import get_summary_by_meeting_id, parse_action_items, save_summary
 from app.crud.transcript import get_transcripts_by_meeting
 from app.schemas.summary import ActionItem, SummaryCreate, SummaryOut
+
+logger = logging.getLogger("app.summary")
+
+
+class SummaryError(Exception):
+    """The summary could not be produced; carries the HTTP status to return."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def summary_to_out(summary) -> SummaryOut:
@@ -23,29 +35,36 @@ def summary_to_out(summary) -> SummaryOut:
 
 
 def summarize_meeting(db: Session, meeting_id: str) -> SummaryOut:
-    """Summarize a meeting's transcripts and store summary + action items."""
+    """Summarize a meeting's transcripts and store summary + action items.
+
+    A stored summary is reused until the meeting gets a newer transcript.
+    """
+    # Taken before the transcripts are read, so one that arrives while the
+    # summary is being written still counts as newer.
+    as_of = datetime.now(timezone.utc).replace(tzinfo=None)
+    transcripts = get_transcripts_by_meeting(db, meeting_id)
     existing = get_summary_by_meeting_id(db, meeting_id)
-    if existing:
+    if existing and not any(t.timestamp > existing.created_at for t in transcripts):
         return summary_to_out(existing)
 
-    transcripts = get_transcripts_by_meeting(db, meeting_id)
     full_text = "\n".join(f"{t.speaker}: {t.text}" for t in transcripts)
 
     with metrics.timed(meeting_id, "summarise"):
-        if summary_mode() == "openai" and openai_api_key():
+        if summary_mode() == "openai" and transcripts:
             summary_text, action_items = _summarize_with_openai(full_text)
         else:
             summary_text, action_items = _summarize_mock(full_text, transcripts)
 
-    created = create_summary(
+    saved = save_summary(
         db,
         SummaryCreate(
             meeting_id=meeting_id,
             summary_text=summary_text,
             action_items=action_items,
         ),
+        created_at=as_of,
     )
-    return summary_to_out(created)
+    return summary_to_out(saved)
 
 
 def _summarize_mock(full_text: str, transcripts) -> tuple[str, list[ActionItem]]:
@@ -71,20 +90,26 @@ def _summarize_mock(full_text: str, transcripts) -> tuple[str, list[ActionItem]]
 
 
 def _summarize_with_openai(full_text: str) -> tuple[str, list[ActionItem]]:
-    from openai import OpenAI
+    from openai import OpenAI, OpenAIError
 
-    client = OpenAI(api_key=openai_api_key())
+    if not openai_api_key():
+        raise SummaryError(503, "SUMMARY_MODE=openai needs OPENAI_API_KEY")
+    client = OpenAI(api_key=openai_api_key(), timeout=60)
     prompt = (
         "Summarize the meeting transcript and extract action items. "
         "Respond with JSON only in this shape:\n"
         '{"summary_text":"...","action_items":[{"owner":"","task":"...","due_hint":null}]}\n\n'
         f"Transcript:\n{full_text}"
     )
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.3,
-    )
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+        )
+    except OpenAIError as exc:
+        logger.exception("OpenAI summary request failed")
+        raise SummaryError(502, "The summary provider request failed") from exc
     content = (response.choices[0].message.content or "").strip()
     parsed = _parse_json_object(content)
     summary_text = str(parsed.get("summary_text") or content)
@@ -97,7 +122,7 @@ def _summarize_with_openai(full_text: str) -> tuple[str, list[ActionItem]]:
                     ActionItem(
                         owner=str(entry.get("owner") or ""),
                         task=str(entry["task"]),
-                        due_hint=entry.get("due_hint"),
+                        due_hint=str(entry["due_hint"]) if entry.get("due_hint") else None,
                     )
                 )
     return summary_text, action_items

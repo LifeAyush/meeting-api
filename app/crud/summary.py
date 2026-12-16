@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 from sqlalchemy.orm import Session
 
@@ -11,14 +12,15 @@ def get_summary_by_meeting_id(db: Session, meeting_id: str) -> Summary | None:
     return db.query(Summary).filter(Summary.meeting_id == meeting_id).first()
 
 
-def create_summary(db: Session, summary: SummaryCreate) -> Summary:
-    """Create a new summary and return the Summary instance."""
-    db_summary = Summary(
-        meeting_id=summary.meeting_id,
-        summary_text=summary.summary_text,
-        action_items_json=json.dumps([item.model_dump() for item in summary.action_items]),
-    )
-    db.add(db_summary)
+def save_summary(db: Session, summary: SummaryCreate, created_at: datetime) -> Summary:
+    """Create the meeting's summary, or replace the one it already has."""
+    db_summary = get_summary_by_meeting_id(db, summary.meeting_id)
+    if db_summary is None:
+        db_summary = Summary(meeting_id=summary.meeting_id)
+        db.add(db_summary)
+    db_summary.summary_text = summary.summary_text
+    db_summary.action_items_json = json.dumps([item.model_dump() for item in summary.action_items])
+    db_summary.created_at = created_at
     db.commit()
     db.refresh(db_summary)
     return db_summary

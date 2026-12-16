@@ -1,5 +1,3 @@
-from datetime import datetime
-
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
 
@@ -13,6 +11,6 @@ class Summary(Base):
     meeting_id = Column(String, ForeignKey("meetings.id"), nullable=False)
     summary_text = Column(String, nullable=False)
     action_items_json = Column(Text, nullable=False, default="[]")
-    created_at = Column(DateTime, default=datetime.now)
+    created_at = Column(DateTime, nullable=False)
 
     meeting = relationship("Meeting", back_populates="summary")
